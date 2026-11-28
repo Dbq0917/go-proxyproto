@@ -2950,3 +2950,190 @@ func TestTrustProxyHeaderFromListener(t *testing.T) {
 		}
 	})
 }
+
+// TestServerFirstWriteDoesNotWaitForHeader pins the MySQL-style deadlock fix:
+// the server greeting must be sent before the client's PROXY header, while the
+// header is still parsed for RemoteAddr and delivered application data.
+func TestServerFirstWriteDoesNotWaitForHeader(t *testing.T) {
+	server, client := net.Pipe()
+	t.Cleanup(func() { _ = server.Close(); _ = client.Close() })
+
+	c := NewConn(server,
+		WithPolicy(REQUIRE),
+		SetReadHeaderTimeout(2*time.Second),
+		WithServerFirst(),
+	)
+
+	greeting := []byte("server greeting")
+	writeDone := make(chan error, 1)
+	go func() {
+		_, err := c.Write(greeting)
+		writeDone <- err
+	}()
+
+	greetingDone := make(chan error, 1)
+	go func() {
+		buf := make([]byte, len(greeting))
+		if _, err := io.ReadFull(client, buf); err != nil {
+			greetingDone <- err
+			return
+		}
+		if !bytes.Equal(buf, greeting) {
+			greetingDone <- fmt.Errorf("unexpected greeting %q", buf)
+			return
+		}
+		greetingDone <- nil
+	}()
+
+	select {
+	case err := <-greetingDone:
+		if err != nil {
+			t.Fatalf("reading greeting: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("server greeting did not arrive before the PROXY header; Write is still blocked")
+	}
+	select {
+	case err := <-writeDone:
+		if err != nil {
+			t.Fatalf("writing greeting: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Write did not return before the PROXY header")
+	}
+
+	payload := []byte("auth packet")
+	wire := append([]byte("PROXY TCP4 10.1.1.1 20.2.2.2 1000 2000\r\n"), payload...)
+	if _, err := client.Write(wire); err != nil {
+		t.Fatalf("writing PROXY header and payload: %v", err)
+	}
+
+	addrDone := make(chan net.Addr, 1)
+	go func() { addrDone <- c.RemoteAddr() }()
+	select {
+	case addr := <-addrDone:
+		if want := net.JoinHostPort(testSourceIPv4Addr, "1000"); addr.String() != want {
+			t.Fatalf("RemoteAddr = %v, want %s", addr, want)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("RemoteAddr did not resolve after the PROXY header arrived")
+	}
+
+	buf := make([]byte, len(payload))
+	if _, err := io.ReadFull(c, buf); err != nil {
+		t.Fatalf("reading payload after the header: %v", err)
+	}
+	if !bytes.Equal(buf, payload) {
+		t.Fatalf("payload = %q, want %q", buf, payload)
+	}
+}
+
+// TestServerFirstRemoteAddrWaitsForHeader pins that the async header read does
+// not make RemoteAddr report the proxy's address: authentication still sees the
+// address carried by the PROXY header once it arrives.
+func TestServerFirstRemoteAddrWaitsForHeader(t *testing.T) {
+	server, client := net.Pipe()
+	t.Cleanup(func() { _ = server.Close(); _ = client.Close() })
+
+	c := NewConn(server,
+		WithPolicy(USE),
+		SetReadHeaderTimeout(time.Second),
+		WithServerFirst(),
+	)
+
+	writeDone := make(chan error, 1)
+	go func() {
+		_, err := c.Write([]byte("greeting"))
+		writeDone <- err
+	}()
+	buf := make([]byte, len("greeting"))
+	if _, err := io.ReadFull(client, buf); err != nil {
+		t.Fatalf("reading greeting: %v", err)
+	}
+	if err := <-writeDone; err != nil {
+		t.Fatalf("writing greeting: %v", err)
+	}
+
+	addrDone := make(chan net.Addr, 1)
+	go func() { addrDone <- c.RemoteAddr() }()
+
+	// RemoteAddr must still be waiting for the header, not returning the
+	// underlying proxy address immediately.
+	time.Sleep(25 * time.Millisecond)
+	if _, err := client.Write([]byte("PROXY TCP4 10.1.1.1 20.2.2.2 1000 2000\r\n")); err != nil {
+		t.Fatalf("writing PROXY header: %v", err)
+	}
+
+	select {
+	case addr := <-addrDone:
+		if want := net.JoinHostPort(testSourceIPv4Addr, "1000"); addr.String() != want {
+			t.Fatalf("RemoteAddr = %v, want %s", addr, want)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("RemoteAddr did not resolve after the PROXY header arrived")
+	}
+}
+
+// TestListenerServerFirst wires the listener option through Accept and checks
+// the greeting and client address end to end over a real TCP connection.
+func TestListenerServerFirst(t *testing.T) {
+	pl := &Listener{
+		Listener:    newLocalListener(t),
+		ServerFirst: true,
+	}
+	t.Cleanup(func() { _ = pl.Close() })
+
+	type acceptResult struct {
+		conn net.Conn
+		err  error
+	}
+	accepted := make(chan acceptResult, 1)
+	go func() {
+		conn, err := pl.Accept()
+		if err == nil {
+			_, err = conn.Write([]byte("greeting"))
+		}
+		accepted <- acceptResult{conn: conn, err: err}
+	}()
+
+	client, err := net.Dial("tcp", pl.Addr().String())
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+	if err := client.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatalf("set client read deadline: %v", err)
+	}
+	buf := make([]byte, len("greeting"))
+	if _, err := io.ReadFull(client, buf); err != nil {
+		t.Fatalf("reading greeting: %v", err)
+	}
+
+	var res acceptResult
+	select {
+	case res = <-accepted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Accept did not return after ServerFirst greeting")
+	}
+	if res.conn == nil {
+		t.Fatalf("Accept: %v", res.err)
+	}
+	t.Cleanup(func() { _ = res.conn.Close() })
+
+	payload := []byte("auth packet")
+	wire := append([]byte("PROXY TCP4 10.1.1.1 20.2.2.2 1000 2000\r\n"), payload...)
+	if _, err := client.Write(wire); err != nil {
+		t.Fatalf("writing PROXY header and payload: %v", err)
+	}
+
+	if want := net.JoinHostPort(testSourceIPv4Addr, "1000"); res.conn.RemoteAddr().String() != want {
+		t.Fatalf("RemoteAddr = %v, want %s", res.conn.RemoteAddr(), want)
+	}
+	buf = make([]byte, len(payload))
+	if _, err := io.ReadFull(res.conn, buf); err != nil {
+		t.Fatalf("reading payload: %v", err)
+	}
+	if !bytes.Equal(buf, payload) {
+		t.Fatalf("payload = %q, want %q", buf, payload)
+	}
+}

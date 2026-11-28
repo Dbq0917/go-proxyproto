@@ -70,6 +70,24 @@ connections. Use `helper/http2.NewServerWithConfig(server, config)` with
 remains available for compatibility with `golang.org/x/net/http2.Server`, and is
 deprecated.
 
+### Server-first protocols
+
+MySQL, SMTP, FTP, and SSH send data before receiving anything from the client.
+For these, enable server-first handling so the first `Write` does not wait for
+the PROXY header before sending the greeting:
+
+```go
+proxyListener := &proxyproto.Listener{
+	Listener:    ln,
+	ServerFirst: true,
+}
+```
+
+With `NewConn`, pass `proxyproto.WithServerFirst()`. Header processing starts in
+the background on the first write. `Read`, `RemoteAddr`, and `LocalAddr` still
+wait for the header, so authentication sees the client address carried by the
+PROXY header rather than the proxy's address.
+
 > [!WARNING]
 > The zero-value configuration requires the PROXY header but still honors it
 > from any peer. It is not safe for listeners reachable by untrusted clients

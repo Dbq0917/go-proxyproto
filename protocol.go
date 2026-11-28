@@ -81,6 +81,13 @@ type Listener struct {
 	// See the sizing note on WithBufferSize: values below 107 bytes break v1
 	// header parsing.
 	ReadBufferSize int
+	// ServerFirst enables support for protocols where the server sends data
+	// before receiving anything from the client, such as MySQL, SMTP, FTP, or
+	// SSH. Header processing starts asynchronously when the connection is
+	// first written to, so the first Write does not wait for the PROXY header.
+	// Read, RemoteAddr, and LocalAddr still wait for header processing, which
+	// keeps the client address accurate for authentication.
+	ServerFirst bool
 }
 
 // Conn is used to wrap and underlying connection which
@@ -90,6 +97,8 @@ type Listener struct {
 type Conn struct {
 	readDeadline atomic.Value // time.Time
 	once         sync.Once
+	asyncOnce    sync.Once
+	processed    atomic.Bool
 	readErr      error
 	conn         net.Conn
 	bufReader    *bufio.Reader
@@ -99,6 +108,11 @@ type Conn struct {
 	ProxyHeaderPolicy Policy
 	Validate          Validator
 	readHeaderTimeout time.Duration
+	// ServerFirst enables support for protocols where the server sends data
+	// before receiving anything from the client. Header processing runs in the
+	// background so Write can send the first bytes without waiting, while Read
+	// and the address accessors still wait for the parsed header.
+	ServerFirst bool
 }
 
 // Validator receives a header and decides whether it is a valid one
@@ -147,6 +161,24 @@ func WithBufferSize(length int) func(*Conn) {
 	}
 }
 
+// WithServerFirst enables support for protocols where the server sends data
+// before receiving anything from the client, such as MySQL, SMTP, FTP, or SSH.
+//
+// In this mode header processing starts in the background on the first Write,
+// so the server greeting can be sent without waiting for the client's PROXY
+// header. Read and RemoteAddr/LocalAddr still wait for header processing, so
+// the client address remains correct for authentication once the connection
+// starts exchanging application data.
+//
+// Use this only when the server is expected to speak first. For client-first
+// protocols the default behavior is preferable because it surfaces header
+// errors before any application data is written.
+func WithServerFirst() func(*Conn) {
+	return func(c *Conn) {
+		c.ServerFirst = true
+	}
+}
+
 // Accept waits for and returns the next valid connection to the listener.
 func (p *Listener) Accept() (net.Conn, error) {
 	for {
@@ -191,6 +223,9 @@ func (p *Listener) Accept() (net.Conn, error) {
 		opts := []func(*Conn){
 			WithPolicy(proxyHeaderPolicy),
 			ValidateHeader(p.ValidateHeader),
+		}
+		if p.ServerFirst {
+			opts = append(opts, WithServerFirst())
 		}
 		if p.ReadBufferSize > 0 {
 			opts = append(opts, WithBufferSize(p.ReadBufferSize))
@@ -303,8 +338,7 @@ func (p *Conn) Read(b []byte) (int, error) {
 
 // Write wraps original conn.Write.
 func (p *Conn) Write(b []byte) (int, error) {
-	// Ensure header processing has completed before writing.
-	if err := p.ensureHeaderProcessed(); err != nil {
+	if err := p.ensureWriteReady(); err != nil {
 		return 0, err
 	}
 	return p.conn.Write(b)
@@ -498,6 +532,7 @@ func (p *Conn) readHeader() error {
 func (p *Conn) ensureHeaderProcessed() error {
 	p.once.Do(func() {
 		p.readErr = p.readHeader()
+		p.processed.Store(true)
 	})
 	if p.readErr != nil {
 		return p.readErr
@@ -505,10 +540,40 @@ func (p *Conn) ensureHeaderProcessed() error {
 	return nil
 }
 
+// StartHeaderProcessing starts header processing in the background. It is safe
+// to call more than once. This is useful for server-first protocols, where the
+// first operation may be a Write that must not wait for the client's PROXY
+// header. WithServerFirst calls it automatically from the write paths.
+func (p *Conn) StartHeaderProcessing() {
+	if p.processed.Load() {
+		return
+	}
+	p.asyncOnce.Do(func() {
+		go func() {
+			_ = p.ensureHeaderProcessed()
+		}()
+	})
+}
+
+// ensureWriteReady returns a header-processing error if processing has already
+// completed. In ServerFirst mode it starts processing in the background and
+// does not wait while the header is still pending, so a server greeting can be
+// sent before the client's PROXY header arrives.
+func (p *Conn) ensureWriteReady() error {
+	if p.ServerFirst {
+		p.StartHeaderProcessing()
+		if !p.processed.Load() {
+			return nil
+		}
+	}
+	return p.ensureHeaderProcessed()
+}
+
 // ReadFrom implements the io.ReaderFrom ReadFrom method.
 func (p *Conn) ReadFrom(r io.Reader) (int64, error) {
-	// Ensure header processing has completed before reading/writing.
-	if err := p.ensureHeaderProcessed(); err != nil {
+	// ReadFrom only reads from the wrapped connection's write side, so in
+	// server-first mode it must not wait for the client's PROXY header.
+	if err := p.ensureWriteReady(); err != nil {
 		return 0, err
 	}
 	if rf, ok := p.conn.(io.ReaderFrom); ok {
